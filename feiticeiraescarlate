@@ -1,0 +1,225 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+
+local localPlayer = Players.LocalPlayer
+local MAX_DISTANCE = 230
+local Prediction = 15
+
+-- Tracks active connections per hitbox instance so nothing leaks or duplicates
+local activeConnections: { [Instance]: RBXScriptConnection } = {}
+
+---------------------------------------------------------------------
+-- Small Draggable Menu & Toggle Button UI
+---------------------------------------------------------------------
+local function createPredictionUI()
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "PredictionMenuGui"
+	screenGui.ResetOnSpawn = false
+
+	-- Parent to CoreGui if available, fallback to PlayerGui
+	local success = pcall(function()
+		screenGui.Parent = CoreGui
+	end)
+	if not success then
+		screenGui.Parent = localPlayer:WaitForChild("PlayerGui")
+	end
+
+	local toggle = Instance.new("TextButton")
+	toggle.Name = "ToggleButton"
+	toggle.Size = UDim2.new(0, 90, 0, 30)
+	toggle.Position = UDim2.new(0, 20, 0.5, -15)
+	toggle.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+	toggle.TextColor3 = Color3.fromRGB(255, 255, 255)
+	toggle.Font = Enum.Font.SourceSansBold
+	toggle.TextSize = 14
+	toggle.Text = "Menu"
+	toggle.Active = true
+	toggle.Draggable = true
+	toggle.Parent = screenGui
+
+	local toggleCorner = Instance.new("UICorner")
+	toggleCorner.CornerRadius = UDim.new(0, 6)
+	toggleCorner.Parent = toggle
+
+	local menu = Instance.new("Frame")
+	menu.Name = "MenuFrame"
+	menu.Size = UDim2.new(0, 190, 0, 95)
+	menu.Position = UDim2.new(0, 120, 0.5, -47)
+	menu.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+	menu.BorderSizePixel = 0
+	menu.Active = true
+	menu.Draggable = true
+	menu.Visible = true
+	menu.Parent = screenGui
+
+	local menuCorner = Instance.new("UICorner")
+	menuCorner.CornerRadius = UDim.new(0, 8)
+	menuCorner.Parent = menu
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -16, 0, 24)
+	titleLabel.Position = UDim2.new(0, 8, 0, 6)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.TextColor3 = Color3.fromRGB(230, 230, 240)
+	titleLabel.Font = Enum.Font.SourceSansBold
+	titleLabel.TextSize = 15
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.Text = "Prediction (Studs)"
+	titleLabel.Parent = menu
+
+	local textBox = Instance.new("TextBox")
+	textBox.Name = "PredictionInput"
+	textBox.Size = UDim2.new(1, -16, 0, 34)
+	textBox.Position = UDim2.new(0, 8, 0, 36)
+	textBox.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+	textBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+	textBox.PlaceholderColor3 = Color3.fromRGB(150, 150, 165)
+	textBox.Font = Enum.Font.SourceSansSemibold
+	textBox.TextSize = 16
+	textBox.ClearTextOnFocus = false
+	textBox.Text = tostring(Prediction)
+	textBox.Parent = menu
+
+	local boxCorner = Instance.new("UICorner")
+	boxCorner.CornerRadius = UDim.new(0, 6)
+	boxCorner.Parent = textBox
+
+	local function applyPredictionValue()
+		local parsed = tonumber(textBox.Text)
+		if parsed then
+			Prediction = parsed
+			textBox.Text = tostring(Prediction)
+		else
+			-- Revert to current valid Prediction if input isn't a number
+			textBox.Text = tostring(Prediction)
+		end
+	end
+
+	textBox.FocusLost:Connect(applyPredictionValue)
+
+	toggle.MouseButton1Click:Connect(function()
+		menu.Visible = not menu.Visible
+	end)
+end
+
+createPredictionUI()
+
+---------------------------------------------------------------------
+-- AimHitbox Tracking Logic
+---------------------------------------------------------------------
+local function getLocalRootPart(): BasePart?
+	local character = localPlayer.Character
+	if not character then
+		return nil
+	end
+	return character:FindFirstChild("HumanoidRootPart") :: BasePart?
+end
+
+local function getNearestPlayerInRange(maxDistance: number): (Player?, BasePart?, Humanoid?)
+	local myRoot = getLocalRootPart()
+	if not myRoot then
+		return nil, nil, nil
+	end
+
+	local nearestPlayer: Player? = nil
+	local nearestRoot: BasePart? = nil
+	local nearestHumanoid: Humanoid? = nil
+	local shortestDistance = maxDistance
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == localPlayer then
+			continue
+		end
+
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local targetRoot = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+		if humanoid and humanoid.Health > 0 and targetRoot then
+			local distance = (targetRoot.Position - myRoot.Position).Magnitude
+			if distance <= shortestDistance then
+				shortestDistance = distance
+				nearestPlayer = player
+				nearestRoot = targetRoot
+				nearestHumanoid = humanoid
+			end
+		end
+	end
+
+	return nearestPlayer, nearestRoot, nearestHumanoid
+end
+
+local function getPredictedCFrame(targetRoot: BasePart, humanoid: Humanoid): CFrame
+	local moveDir = humanoid.MoveDirection
+	local targetPos = targetRoot.Position
+
+	if moveDir.Magnitude > 0.05 then
+		targetPos += moveDir.Unit * Prediction
+	end
+
+	return CFrame.lookAt(targetPos, targetPos + targetRoot.CFrame.LookVector)
+end
+
+local function stopTracking(hitbox: Instance)
+	local conn = activeConnections[hitbox]
+	if conn then
+		conn:Disconnect()
+		activeConnections[hitbox] = nil
+	end
+end
+
+local function startTracking(hitbox: Instance)
+	if not hitbox:IsA("BasePart") then
+		warn("AimHitbox is not a BasePart; cannot set CFrame.")
+		return
+	end
+
+	-- Avoid duplicate loops if already tracked
+	if activeConnections[hitbox] then
+		return
+	end
+
+	hitbox.Anchored = true
+	hitbox.CanCollide = false
+
+	local conn = RunService.Heartbeat:Connect(function()
+		-- Stop immediately if removed from Workspace or parented to nil
+		if not hitbox:IsDescendantOf(workspace) then
+			stopTracking(hitbox)
+			return
+		end
+
+		local _, targetRoot, targetHumanoid = getNearestPlayerInRange(MAX_DISTANCE)
+		if targetRoot and targetHumanoid then
+			hitbox.CFrame = getPredictedCFrame(targetRoot, targetHumanoid)
+		end
+	end)
+
+	activeConnections[hitbox] = conn
+
+	-- Stop as soon as it leaves Workspace (e.g., Parent = nil or moved out)
+	hitbox.AncestryChanged:Connect(function(_, newParent)
+		if not newParent or not hitbox:IsDescendantOf(workspace) then
+			stopTracking(hitbox)
+		end
+	end)
+
+	hitbox.Destroying:Connect(function()
+		stopTracking(hitbox)
+	end)
+end
+
+-- If an AimHitbox already exists in Workspace when the script starts, attach to it
+for _, child in ipairs(workspace:GetChildren()) do
+	if child.Name == "AimHitbox" then
+		startTracking(child)
+	end
+end
+
+-- Auto-start whenever a new AimHitbox is added to Workspace
+workspace.ChildAdded:Connect(function(child: Instance)
+	if child.Name == "AimHitbox" then
+		startTracking(child)
+	end
+end)
